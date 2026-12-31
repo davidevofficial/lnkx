@@ -112,75 +112,83 @@ pub struct Lnk {
     absolute_path: Option<String>,
 }
 
-impl Lnk {
-    fn absolute_path(self: &mut Self, base: String){
-        let mut mountpoint: Option<String> = None;
-        if self.working_dir.is_some(){
-            let drives = get_drives();
-            for d in drives{
-                if self.volume_label.is_none(){
-                    // Add relative working dir
-                    let r = self.working_dir.clone();
-                    let relative = r.unwrap().clone().replace('\\', "/");
-                    let dir = Path::new(&base).parent().unwrap_or_else(|| Path::new("."));
-                    let absolute = std::fs::canonicalize(dir.join(relative));
-                    if absolute.is_ok(){
-                        match absolute.unwrap().to_str(){
-                            Some(a) => {self.working_dir = Some(a.to_string());},
-                            None => {self.working_dir = None},
-                        }
-                    }
-                } else if d.label == self.volume_label.clone().unwrap(){
-                    mountpoint = Some(d.mountpoint.clone());
-                    let w = self.working_dir.clone();
-                    let unix = w.unwrap().clone().replace('\\', "/");
-                    let unix = mountpoint.clone().unwrap() + &unix[2..unix.len()];
-                    if Path::new(&unix).exists(){
-                        self.working_dir = Some(unix);
-                    }else{
-                        self.working_dir = None;
-                    }
-                }
-            }
-        }
+/// "D:\dir\file" -> "dir/file". Returns None if there's no drive letter.
+fn strip_drive(win_path: &str) -> Option<String> {
+    let b = win_path.as_bytes();
+    if b.len() < 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
+        return None;
+    }
+    Some(win_path[2..].replace('\\', "/").trim_start_matches('/').to_string())
+}
 
-        if self.relative_path.is_some(){
-            let r = self.relative_path.clone();
-            let relative = r.unwrap().clone().replace('\\', "/");
-            let dir = Path::new(&base).parent().unwrap_or_else(|| Path::new("."));
-            let absolute = std::fs::canonicalize(dir.join(relative));
-            if absolute.is_ok(){
-                match absolute.unwrap().to_str(){
-                    Some(a) => {self.absolute_path = Some(a.to_string());},
-                    None => {},
-                }
-            }
-        }
-        match self.absolute_path{
-            Some(_) => return,
-            None => {
-                // todo!("So basically the problem is that if the relative is broken I shall use the LOCAL BASE PATH and I have to cross check the volume label with the current one using lsblk ");
-                // Find from the drives which has the same label
-                if mountpoint.is_none(){
-                    let drives = get_drives();
-                    for d in drives{
-                        if d.label == self.volume_label.clone().unwrap(){
-                            mountpoint = Some(d.mountpoint.clone());
-                        }
-                    }
-                }
-                let w = self.local_base_path.clone();
-                let unix = w.unwrap().clone().replace('\\', "/");
-                let unix = mountpoint.clone().unwrap() + &unix[2..unix.len()];
-                if Path::new(&unix).exists(){
-                    self.absolute_path = Some(unix);
-                }else{
-                    self.absolute_path = None;
-                }
-            },
-        }
+/// Searches the volume(s) with this label. If no mounted volume has it,
+/// searches "/" and then every mountpoint.
+fn find_on_drives<'a>(
+    relative: &str,
+    label: Option<&str>,
+    drives: &'a [Drive],
+    preferred: Option<&'a str>,
+) -> Option<String> {
+    // Skips unmounted devices ("") and "[SWAP]"
+    let mounted = || {
+        drives.iter()
+            .filter(|d| d.mountpoint.starts_with('/'))
+    };
+
+    let mut roots: Vec<&str> = mounted()
+        .filter(|d| label.is_some_and(|l| !l.is_empty() && d.label == l))
+        .map(|d| d.mountpoint.as_str())
+        .collect();
+
+    if roots.is_empty() {
+        roots.push("/");
+        roots.extend(mounted().map(|d| d.mountpoint.as_str()));
+    }
+    if let Some(p) = preferred {
+        roots.insert(0, p);
     }
 
+    roots.into_iter()
+        .map(|root| Path::new(root).join(relative))
+        .find(|candidate| candidate.exists())
+        .map(|found| found.to_string_lossy().into_owned())
+}
+
+impl Lnk {
+    fn absolute_path(&mut self, base: String) {
+        let drives = get_drives();
+        let label = self.volume_label.clone();
+        let dir = Path::new(&base).parent().unwrap_or_else(|| Path::new("."));
+        let from_lnk_dir = |rel: &str| {
+            std::fs::canonicalize(dir.join(rel.replace('\\', "/")))
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        };
+
+        // Target: relative path first, then local base path on the drives
+        self.absolute_path = self.relative_path.as_deref()
+            .and_then(&from_lnk_dir)
+            .or_else(|| {
+                let rel = strip_drive(self.local_base_path.as_deref()?)?;
+                find_on_drives(&rel, label.as_deref(), &drives, None)
+            });
+
+        // Working dir: try the volume the target was found on first
+        if let Some(w) = self.working_dir.take() {
+            self.working_dir = match strip_drive(&w) {
+                Some(rel) => {
+                    let preferred = self.absolute_path.as_deref().and_then(|target| {
+                        drives.iter()
+                            .map(|d| d.mountpoint.as_str())
+                            .filter(|m| m.starts_with('/') && Path::new(target).starts_with(m))
+                            .max_by_key(|m| m.len())
+                    });
+                    find_on_drives(&rel, label.as_deref(), &drives, preferred)
+                }
+                None => from_lnk_dir(&w),
+            };
+        }
+    }
 }
 
 fn split_args(s: &str) -> Option<Vec<String>> {
